@@ -41,7 +41,7 @@ constexpr uint8_t GAUGE_TICK_COUNT = 13;
 constexpr int16_t GAUGE_TICK_INNER_RADIUS = 114;
 constexpr int16_t GAUGE_TICK_OUTER_RADIUS = 119;
 constexpr int16_t GAUGE_INDICATOR_RADIUS = 113;
-constexpr int16_t GAUGE_INDICATOR_DOT_RADIUS = 8;
+constexpr int16_t GAUGE_INDICATOR_DOT_RADIUS = 5;
 constexpr float GAUGE_SWEEP_START_DEG = 135.0f;
 constexpr float GAUGE_SWEEP_DEG = 270.0f;
 constexpr float PI_F = 3.14159265f;
@@ -230,6 +230,9 @@ void gaugeCenterPrint(const char *text, int16_t y) {
   tft->print(text);
 }
 
+// Low-level draw (no implicit CS/transaction wrapping) so callers can batch
+// many of these plus dot fills into a single SPI transaction - see the
+// per-frame callers below for why that matters.
 void drawGaugeTick(uint8_t tick) {
   const float fraction = static_cast<float>(tick) / (GAUGE_TICK_COUNT - 1);
   const float angle =
@@ -242,13 +245,15 @@ void drawGaugeTick(uint8_t tick) {
       static_cast<int16_t>(lroundf(cosf(angle) * GAUGE_TICK_OUTER_RADIUS));
   const int16_t outerY = GAUGE_CENTER_Y +
       static_cast<int16_t>(lroundf(sinf(angle) * GAUGE_TICK_OUTER_RADIUS));
-  tft->drawLine(innerX, innerY, outerX, outerY, 0x7BEF);
+  tft->writeLine(innerX, innerY, outerX, outerY, 0x7BEF);
 }
 
 void drawGaugeScale() {
+  tft->startWrite();
   for (uint8_t tick = 0; tick < GAUGE_TICK_COUNT; ++tick) {
     drawGaugeTick(tick);
   }
+  tft->endWrite();
 }
 
 // Redraws any tick whose endpoint actually lies within reach of a dot that
@@ -367,6 +372,11 @@ void animateGaugeIndicator(uint32_t now) {
   }
 
   if (gaugeIndicatorDrawn) {
+    // Batch every circle/line for this frame into a single SPI transaction
+    // (one CS assert/release) instead of one per shape - with a bigger dot
+    // there's more data per frame, so per-call CS-toggle overhead was
+    // becoming a real source of visible flicker.
+    tft->startWrite();
     // Instead of erasing the head's old spot outright, it becomes the
     // newest (brightest) tail segment, producing a fading comet trail.
     if (tailLength == GAUGE_TAIL_LENGTH) {
@@ -374,8 +384,9 @@ void animateGaugeIndicator(uint32_t now) {
       // really is erased, patching any tick its actual erased position
       // could have touched (same trick used for the head, to avoid flicker).
       const uint8_t oldestIndex = GAUGE_TAIL_LENGTH - 1;
-      tft->fillCircle(tailX[oldestIndex], tailY[oldestIndex],
-                      GAUGE_INDICATOR_DOT_RADIUS, RGB565_BLACK);
+      tft->writeFillEllipseHelper(tailX[oldestIndex], tailY[oldestIndex],
+                                  GAUGE_INDICATOR_DOT_RADIUS,
+                                  GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_BLACK);
       repairTicksNear(tailX[oldestIndex], tailY[oldestIndex]);
     } else {
       ++tailLength;
@@ -385,17 +396,25 @@ void animateGaugeIndicator(uint32_t now) {
     for (uint8_t i = tailLength - 1; i > 0; --i) {
       tailX[i] = tailX[i - 1];
       tailY[i] = tailY[i - 1];
-      tft->fillCircle(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
-                      GAUGE_TAIL_COLORS[i]);
+      tft->writeFillEllipseHelper(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
+                                  GAUGE_INDICATOR_DOT_RADIUS, 3, 0,
+                                  GAUGE_TAIL_COLORS[i]);
     }
     tailX[0] = lastIndicatorX;
     tailY[0] = lastIndicatorY;
-    tft->fillCircle(tailX[0], tailY[0], GAUGE_INDICATOR_DOT_RADIUS,
-                    GAUGE_TAIL_COLORS[0]);
+    tft->writeFillEllipseHelper(tailX[0], tailY[0], GAUGE_INDICATOR_DOT_RADIUS,
+                                GAUGE_INDICATOR_DOT_RADIUS, 3, 0,
+                                GAUGE_TAIL_COLORS[0]);
+    lastIndicatorX = x;
+    lastIndicatorY = y;
+    tft->writeFillEllipseHelper(x, y, GAUGE_INDICATOR_DOT_RADIUS,
+                                GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_RED);
+    tft->endWrite();
+  } else {
+    lastIndicatorX = x;
+    lastIndicatorY = y;
+    tft->fillCircle(x, y, GAUGE_INDICATOR_DOT_RADIUS, RGB565_RED);
   }
-  lastIndicatorX = x;
-  lastIndicatorY = y;
-  tft->fillCircle(x, y, GAUGE_INDICATOR_DOT_RADIUS, RGB565_RED);
   gaugeIndicatorDrawn = true;
 }
 
@@ -433,14 +452,17 @@ void drawGauge(const Reading &reading, bool valid, bool fullRedraw) {
     // currently-tracked needle/tail paint first and restart them from
     // scratch, so nothing is left half-erased or inconsistent afterward.
     if (gaugeIndicatorDrawn) {
-      tft->fillCircle(lastIndicatorX, lastIndicatorY, GAUGE_INDICATOR_DOT_RADIUS,
-                      RGB565_BLACK);
+      tft->startWrite();
+      tft->writeFillEllipseHelper(lastIndicatorX, lastIndicatorY,
+                                  GAUGE_INDICATOR_DOT_RADIUS,
+                                  GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_BLACK);
       repairTicksNear(lastIndicatorX, lastIndicatorY);
       for (uint8_t i = 0; i < tailLength; ++i) {
-        tft->fillCircle(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
-                        RGB565_BLACK);
+        tft->writeFillEllipseHelper(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
+                                    GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_BLACK);
         repairTicksNear(tailX[i], tailY[i]);
       }
+      tft->endWrite();
       gaugeIndicatorDrawn = false;
       tailLength = 0;
     }
