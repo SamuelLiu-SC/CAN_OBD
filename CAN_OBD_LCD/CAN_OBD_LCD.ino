@@ -8,8 +8,11 @@
 
 hd44780_I2Cexp lcd;
 
-// GC9A01 240x240 round TFT, driven over software SPI (D2-D7 are the
-// board's hardware SPI pins).
+// GC9A01 240x240 round TFT, driven over software (bit-banged) SPI.
+// NOTE: hardware SPI is NOT used here because its SCK pin is fixed to D13 on
+// this board, which collides with the onboard CAN controller's fixed RX pin
+// (PIN_CAN0_RX = 13, PIN_CAN0_TX = 10 - see pins_arduino.h). Software SPI
+// just bit-bangs plain GPIO, so these pins can be anything free.
 //   SCL (SCK)  -> D7     RES (RST) -> D5     CS  -> D3
 //   SDA (MOSI) -> D6     DC        -> D4     BLK -> D2
 constexpr uint8_t TFT_SCLK = 7;
@@ -54,7 +57,9 @@ constexpr uint8_t GAUGE_BUTTON_PIN = 8;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
 
 // Rotary encoder (e.g. KY-040): rotating changes the displayed reading, same
-// as GAUGE_BUTTON_PIN. SW is wired but currently unused.
+// as GAUGE_BUTTON_PIN. SW is wired but currently unused. D11/D12 are
+// otherwise-unused plain GPIO here since the TFT uses software SPI; avoid
+// D10/D13, which are this board's fixed CAN TX/RX pins.
 constexpr uint8_t ENCODER_SW_PIN = 9;
 constexpr uint8_t ENCODER_DT_PIN = 11;
 constexpr uint8_t ENCODER_CLK_PIN = 12;
@@ -68,6 +73,13 @@ constexpr uint32_t POLL_INTERVAL_MS = 1000;
 constexpr uint32_t RESPONSE_TIMEOUT_MS = 750;
 constexpr uint32_t VALUE_TIMEOUT_MS = 15000;
 constexpr uint32_t SCROLL_INTERVAL_MS = 2000;
+
+// Supported-PID scan (encoder SW press): Mode 01 PIDs 0x00, 0x20, 0x40, ...
+// 0xE0 each return a 32-bit bitmap of which of the next 32 PIDs the vehicle
+// supports; the bitmap's last bit says whether to continue to the next
+// block. Walking the chain and summing the set bits gives the total count.
+constexpr uint8_t PID_SCAN_BLOCK_COUNT = 8;
+constexpr uint32_t PID_SCAN_RESULT_DISPLAY_MS = 5000;
 
 enum class ValueFormat {
   Rpm,
@@ -112,6 +124,18 @@ bool txError = false;
 bool canReady = false;
 uint32_t demoAnimStartAt = 0;
 
+enum class PidScanState {
+  Idle,
+  Requesting,
+  ShowingResult
+};
+PidScanState pidScanState = PidScanState::Idle;
+uint8_t pidScanBlock = 0;
+uint16_t pidScanSupportedCount = 0;
+bool pidScanAwaitingResponse = false;
+uint32_t pidScanRequestAt = 0;
+uint32_t pidScanResultShownAt = 0;
+
 // Tracks what the gauge last rendered so it only redraws when something
 // actually changes, since a full-rect TFT redraw is much slower than an LCD
 // row update.
@@ -141,6 +165,20 @@ void refreshDisplay(uint32_t now) {
   if (!canReady) {
     printLine(0, "CAN init failed");
     printLine(1, "TFT demo mode");
+    return;
+  }
+  if (pidScanState == PidScanState::Requesting) {
+    char line[17];
+    snprintf(line, sizeof(line), "Scanning PID %02X", pidScanBlock * 0x20);
+    printLine(0, line);
+    printLine(1, "Please wait...");
+    return;
+  }
+  if (pidScanState == PidScanState::ShowingResult) {
+    char line[17];
+    snprintf(line, sizeof(line), "PIDs found: %u", pidScanSupportedCount);
+    printLine(0, line);
+    printLine(1, "");
     return;
   }
   for (uint8_t row = 0; row < 2; ++row) {
@@ -173,20 +211,24 @@ void gaugeCenterPrint(const char *text, int16_t y) {
   tft->print(text);
 }
 
+void drawGaugeTick(uint8_t tick) {
+  const float fraction = static_cast<float>(tick) / (GAUGE_TICK_COUNT - 1);
+  const float angle =
+      (GAUGE_SWEEP_START_DEG + fraction * GAUGE_SWEEP_DEG) * PI_F / 180.0f;
+  const int16_t innerX = GAUGE_CENTER_X +
+      static_cast<int16_t>(lroundf(cosf(angle) * GAUGE_TICK_INNER_RADIUS));
+  const int16_t innerY = GAUGE_CENTER_Y +
+      static_cast<int16_t>(lroundf(sinf(angle) * GAUGE_TICK_INNER_RADIUS));
+  const int16_t outerX = GAUGE_CENTER_X +
+      static_cast<int16_t>(lroundf(cosf(angle) * GAUGE_TICK_OUTER_RADIUS));
+  const int16_t outerY = GAUGE_CENTER_Y +
+      static_cast<int16_t>(lroundf(sinf(angle) * GAUGE_TICK_OUTER_RADIUS));
+  tft->drawLine(innerX, innerY, outerX, outerY, 0x7BEF);
+}
+
 void drawGaugeScale() {
   for (uint8_t tick = 0; tick < GAUGE_TICK_COUNT; ++tick) {
-    const float fraction = static_cast<float>(tick) / (GAUGE_TICK_COUNT - 1);
-    const float angle =
-        (GAUGE_SWEEP_START_DEG + fraction * GAUGE_SWEEP_DEG) * PI_F / 180.0f;
-    const int16_t innerX = GAUGE_CENTER_X +
-        static_cast<int16_t>(lroundf(cosf(angle) * GAUGE_TICK_INNER_RADIUS));
-    const int16_t innerY = GAUGE_CENTER_Y +
-        static_cast<int16_t>(lroundf(sinf(angle) * GAUGE_TICK_INNER_RADIUS));
-    const int16_t outerX = GAUGE_CENTER_X +
-        static_cast<int16_t>(lroundf(cosf(angle) * GAUGE_TICK_OUTER_RADIUS));
-    const int16_t outerY = GAUGE_CENTER_Y +
-        static_cast<int16_t>(lroundf(sinf(angle) * GAUGE_TICK_OUTER_RADIUS));
-    tft->drawLine(innerX, innerY, outerX, outerY, 0x7BEF);
+    drawGaugeTick(tick);
   }
 }
 
@@ -251,6 +293,7 @@ void animateGaugeIndicator(uint32_t now) {
 
   const float targetFraction =
       gaugeTargetValid ? gaugeTargetFraction : demoGaugeFraction(now);
+  const float oldFraction = gaugeShownFraction;
 
   float delta = targetFraction - gaugeShownFraction;
   if (gaugeIndicatorDrawn && fabsf(delta) < 0.0005f) {
@@ -274,9 +317,19 @@ void animateGaugeIndicator(uint32_t now) {
   }
 
   if (gaugeIndicatorDrawn) {
+    // Only patch the one or two ticks the erased dot could have touched
+    // instead of redrawing all GAUGE_TICK_COUNT lines every frame - a full
+    // scale redraw at ~50 fps is what was causing the visible flicker.
     tft->fillCircle(lastIndicatorX, lastIndicatorY,
                     GAUGE_INDICATOR_DOT_RADIUS, RGB565_BLACK);
-    drawGaugeScale();
+    const float exactTick = oldFraction * (GAUGE_TICK_COUNT - 1);
+    const uint8_t tickLow = static_cast<uint8_t>(exactTick);
+    const uint8_t tickHigh =
+        tickLow + 1 < GAUGE_TICK_COUNT ? tickLow + 1 : tickLow;
+    drawGaugeTick(tickLow);
+    if (tickHigh != tickLow) {
+      drawGaugeTick(tickHigh);
+    }
   }
   lastIndicatorX = x;
   lastIndicatorY = y;
@@ -386,6 +439,107 @@ void updateEncoder(uint32_t now) {
       } else {
         gaugeReadingIndex = (gaugeReadingIndex + READING_COUNT - 1) % READING_COUNT;
       }
+    }
+  }
+}
+
+// Pressing the encoder's switch starts a supported-PID scan (ignored if one
+// is already running, or CAN isn't ready).
+void updateEncoderSwitch(uint32_t now) {
+  static bool lastReading = HIGH;
+  static bool buttonState = HIGH;
+  static uint32_t lastChangeAt = 0;
+  const bool reading = digitalRead(ENCODER_SW_PIN);
+
+  if (reading != lastReading) {
+    lastChangeAt = now;
+    lastReading = reading;
+  }
+
+  if (now - lastChangeAt >= BUTTON_DEBOUNCE_MS && reading != buttonState) {
+    buttonState = reading;
+    if (buttonState == LOW && canReady && pidScanState == PidScanState::Idle) {
+      pidScanState = PidScanState::Requesting;
+      pidScanBlock = 0;
+      pidScanSupportedCount = 0;
+      pidScanAwaitingResponse = false;
+      Serial.println("Starting OBD-II supported-PID scan");
+    }
+  }
+}
+
+uint8_t countSetBits(uint32_t value) {
+  uint8_t count = 0;
+  while (value) {
+    value &= value - 1;
+    ++count;
+  }
+  return count;
+}
+
+void requestPidSupportBlock(uint32_t now) {
+  const uint8_t pid = pidScanBlock * 0x20;
+  const uint8_t data[8] = {0x02, 0x01, pid, 0, 0, 0, 0, 0};
+  const CanMsg message(CanStandardId(REQUEST_ID), sizeof(data), data);
+  const int result = CAN.write(message);
+  if (result < 0) {
+    Serial.print("PID scan request failed: ");
+    Serial.println(result);
+    pidScanState = PidScanState::ShowingResult;
+    pidScanResultShownAt = now;
+    return;
+  }
+  pidScanRequestAt = now;
+  pidScanAwaitingResponse = true;
+}
+
+void processPidScanResponse(const CanMsg &message, uint32_t now) {
+  if (!message.isStandardId() || message.getStandardId() < 0x7E8 ||
+      message.getStandardId() > 0x7EF || message.data_length < 4) {
+    return;
+  }
+
+  const uint8_t expectedPid = pidScanBlock * 0x20;
+  const uint8_t payloadLength = message.data[0];
+  if (payloadLength < 6 || message.data_length < payloadLength + 1 ||
+      message.data[1] != 0x41 || message.data[2] != expectedPid) {
+    return;
+  }
+
+  pidScanAwaitingResponse = false;
+  const uint32_t bitmap = (static_cast<uint32_t>(message.data[3]) << 24) |
+                           (static_cast<uint32_t>(message.data[4]) << 16) |
+                           (static_cast<uint32_t>(message.data[5]) << 8) |
+                           message.data[6];
+  pidScanSupportedCount += countSetBits(bitmap);
+
+  // The bitmap's last bit says whether the *next* block's query PID
+  // (0x20, 0x40, ...) is itself supported; if not, there's nothing further.
+  const bool hasNextBlock = (bitmap & 0x01) != 0;
+  ++pidScanBlock;
+  if (!hasNextBlock || pidScanBlock >= PID_SCAN_BLOCK_COUNT) {
+    pidScanState = PidScanState::ShowingResult;
+    pidScanResultShownAt = now;
+  }
+}
+
+void updatePidScan(uint32_t now) {
+  if (pidScanState == PidScanState::Requesting) {
+    if (pidScanAwaitingResponse) {
+      if (now - pidScanRequestAt > RESPONSE_TIMEOUT_MS) {
+        Serial.println("PID scan response timeout, stopping scan");
+        pidScanAwaitingResponse = false;
+        pidScanState = PidScanState::ShowingResult;
+        pidScanResultShownAt = now;
+      }
+    } else if (!awaitingResponse) {
+      // Wait for any in-flight normal reading request to finish first so
+      // its response can't be mistaken for a scan response.
+      requestPidSupportBlock(now);
+    }
+  } else if (pidScanState == PidScanState::ShowingResult) {
+    if (now - pidScanResultShownAt >= PID_SCAN_RESULT_DISPLAY_MS) {
+      pidScanState = PidScanState::Idle;
     }
   }
 }
@@ -510,12 +664,15 @@ void loop() {
   const uint32_t now = millis();
   updateGaugeButton(now);
   updateEncoder(now);
+  updateEncoderSwitch(now);
 
   if (canReady) {
     // Bound the work per loop even on a busy vehicle network.
     for (uint8_t count = 0; count < 32 && CAN.available(); ++count) {
       const CanMsg message = CAN.read();
-      if (awaitingResponse && now - requestAt <= RESPONSE_TIMEOUT_MS) {
+      if (pidScanAwaitingResponse && now - pidScanRequestAt <= RESPONSE_TIMEOUT_MS) {
+        processPidScanResponse(message, now);
+      } else if (awaitingResponse && now - requestAt <= RESPONSE_TIMEOUT_MS) {
         processResponse(message, now);
       }
     }
@@ -526,16 +683,23 @@ void loop() {
       awaitingResponse = false;
     }
 
-    if (!awaitingResponse && now - lastGaugePollAt >= GAUGE_POLL_INTERVAL_MS) {
-      lastGaugePollAt = now;
-      requestPid(gaugeReadingIndex, now);
-    } else if (!awaitingResponse && now - lastPollAt >= POLL_INTERVAL_MS) {
-      lastPollAt = now;
-      while (nextReading == gaugeReadingIndex) {
+    updatePidScan(now);
+
+    // Normal reading polls are paused while a PID scan is in progress (or
+    // its result is being shown), so they don't contend with the scan's
+    // own requests/responses on the bus.
+    if (pidScanState == PidScanState::Idle) {
+      if (!awaitingResponse && now - lastGaugePollAt >= GAUGE_POLL_INTERVAL_MS) {
+        lastGaugePollAt = now;
+        requestPid(gaugeReadingIndex, now);
+      } else if (!awaitingResponse && now - lastPollAt >= POLL_INTERVAL_MS) {
+        lastPollAt = now;
+        while (nextReading == gaugeReadingIndex) {
+          nextReading = (nextReading + 1) % READING_COUNT;
+        }
+        requestPid(nextReading, now);
         nextReading = (nextReading + 1) % READING_COUNT;
       }
-      requestPid(nextReading, now);
-      nextReading = (nextReading + 1) % READING_COUNT;
     }
   }
 
