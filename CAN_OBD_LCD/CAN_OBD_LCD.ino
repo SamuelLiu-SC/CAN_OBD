@@ -135,6 +135,12 @@ uint16_t pidScanSupportedCount = 0;
 bool pidScanAwaitingResponse = false;
 uint32_t pidScanRequestAt = 0;
 uint32_t pidScanResultShownAt = 0;
+// Raw per-block supported-PID bitmaps from the last scan, so the encoder
+// can later tell which of readings[] the vehicle actually confirmed it
+// supports. pidScanBlocksCompleted is how many of these are valid/current.
+uint32_t pidSupportBitmap[PID_SCAN_BLOCK_COUNT] = {0};
+uint8_t pidScanBlocksCompleted = 0;
+bool pidScanHasResults = false;
 
 // Tracks what the gauge last rendered so it only redraws when something
 // actually changes, since a full-rect TFT redraw is much slower than an LCD
@@ -423,6 +429,41 @@ void updateGaugeButton(uint32_t now) {
   }
 }
 
+// Tells whether a PID was confirmed supported by the last completed scan.
+// Before any scan has run, everything is treated as supported so behavior
+// is unchanged (the encoder/button simply step through all of readings[]).
+bool isPidSupported(uint8_t pid) {
+  if (!pidScanHasResults) {
+    return true;
+  }
+  const uint8_t block = (pid - 1) / 32;
+  if (block >= pidScanBlocksCompleted) {
+    // The scan stopped before reaching this PID's block, so there's no
+    // evidence either way; treat it as unsupported rather than guessing.
+    return false;
+  }
+  const uint8_t posWithinBlock = (pid - 1) % 32;
+  const uint32_t mask = static_cast<uint32_t>(1) << (31 - posWithinBlock);
+  return (pidSupportBitmap[block] & mask) != 0;
+}
+
+// Moves gaugeReadingIndex to the next (or previous) entry that the last scan
+// confirmed as supported, wrapping around and skipping unsupported ones. If
+// none qualify (or no scan has run), this just steps by one as before.
+void stepGaugeReading(bool forward) {
+  size_t index = gaugeReadingIndex;
+  for (size_t attempts = 0; attempts < READING_COUNT; ++attempts) {
+    index = forward ? (index + 1) % READING_COUNT
+                     : (index + READING_COUNT - 1) % READING_COUNT;
+    if (isPidSupported(readings[index].pid)) {
+      gaugeReadingIndex = index;
+      return;
+    }
+  }
+  gaugeReadingIndex = forward ? (gaugeReadingIndex + 1) % READING_COUNT
+                              : (gaugeReadingIndex + READING_COUNT - 1) % READING_COUNT;
+}
+
 // Decodes quadrature steps on the falling edge of CLK: DT's level at that
 // moment indicates rotation direction.
 void updateEncoder(uint32_t now) {
@@ -434,11 +475,7 @@ void updateEncoder(uint32_t now) {
     lastClkState = clkState;
     if (clkState == LOW && now - lastStepAt >= ENCODER_DEBOUNCE_MS) {
       lastStepAt = now;
-      if (digitalRead(ENCODER_DT_PIN) == HIGH) {
-        gaugeReadingIndex = (gaugeReadingIndex + 1) % READING_COUNT;
-      } else {
-        gaugeReadingIndex = (gaugeReadingIndex + READING_COUNT - 1) % READING_COUNT;
-      }
+      stepGaugeReading(digitalRead(ENCODER_DT_PIN) == HIGH);
     }
   }
 }
@@ -512,11 +549,14 @@ void processPidScanResponse(const CanMsg &message, uint32_t now) {
                            (static_cast<uint32_t>(message.data[5]) << 8) |
                            message.data[6];
   pidScanSupportedCount += countSetBits(bitmap);
+  pidSupportBitmap[pidScanBlock] = bitmap;
 
   // The bitmap's last bit says whether the *next* block's query PID
   // (0x20, 0x40, ...) is itself supported; if not, there's nothing further.
   const bool hasNextBlock = (bitmap & 0x01) != 0;
   ++pidScanBlock;
+  pidScanBlocksCompleted = pidScanBlock;
+  pidScanHasResults = true;
   if (!hasNextBlock || pidScanBlock >= PID_SCAN_BLOCK_COUNT) {
     pidScanState = PidScanState::ShowingResult;
     pidScanResultShownAt = now;
