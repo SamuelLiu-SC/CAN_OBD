@@ -49,6 +49,13 @@ constexpr float GAUGE_ANIM_MIN_STEP = 0.004f;
 constexpr uint8_t GAUGE_BUTTON_PIN = 8;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
 
+// Rotary encoder (e.g. KY-040): rotating changes the displayed reading, same
+// as GAUGE_BUTTON_PIN. SW is wired but currently unused.
+constexpr uint8_t ENCODER_SW_PIN = 9;
+constexpr uint8_t ENCODER_DT_PIN = 11;
+constexpr uint8_t ENCODER_CLK_PIN = 12;
+constexpr uint32_t ENCODER_DEBOUNCE_MS = 2;
+
 constexpr uint32_t REQUEST_ID = 0x7DF;
 constexpr uint8_t PID_RPM = 0x0C;
 constexpr uint8_t PID_RUNTIME = 0x1F;
@@ -349,6 +356,26 @@ void updateGaugeButton(uint32_t now) {
   }
 }
 
+// Decodes quadrature steps on the falling edge of CLK: DT's level at that
+// moment indicates rotation direction.
+void updateEncoder(uint32_t now) {
+  static uint8_t lastClkState = HIGH;
+  static uint32_t lastStepAt = 0;
+  const uint8_t clkState = digitalRead(ENCODER_CLK_PIN);
+
+  if (clkState != lastClkState) {
+    lastClkState = clkState;
+    if (clkState == LOW && now - lastStepAt >= ENCODER_DEBOUNCE_MS) {
+      lastStepAt = now;
+      if (digitalRead(ENCODER_DT_PIN) == HIGH) {
+        gaugeReadingIndex = (gaugeReadingIndex + 1) % READING_COUNT;
+      } else {
+        gaugeReadingIndex = (gaugeReadingIndex + READING_COUNT - 1) % READING_COUNT;
+      }
+    }
+  }
+}
+
 void requestPid(size_t readingIndex, uint32_t now) {
   const uint8_t data[8] = {0x02, 0x01, readings[readingIndex].pid, 0, 0, 0, 0, 0};
   const CanMsg message(CanStandardId(REQUEST_ID), sizeof(data), data);
@@ -421,6 +448,9 @@ void processResponse(const CanMsg &message, uint32_t now) {
 void setup() {
   Serial.begin(115200);
   pinMode(GAUGE_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(ENCODER_CLK_PIN, INPUT_PULLUP);
+  pinMode(ENCODER_DT_PIN, INPUT_PULLUP);
+  pinMode(ENCODER_SW_PIN, INPUT_PULLUP);
   const int lcdStatus = lcd.begin(16, 2);
   if (lcdStatus != 0) {
     Serial.print("LCD initialization failed: ");
@@ -463,6 +493,7 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
   updateGaugeButton(now);
+  updateEncoder(now);
 
   // Bound the work per loop even on a busy vehicle network.
   for (uint8_t count = 0; count < 32 && CAN.available(); ++count) {
