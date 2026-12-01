@@ -41,7 +41,7 @@ constexpr uint8_t GAUGE_TICK_COUNT = 13;
 constexpr int16_t GAUGE_TICK_INNER_RADIUS = 114;
 constexpr int16_t GAUGE_TICK_OUTER_RADIUS = 119;
 constexpr int16_t GAUGE_INDICATOR_RADIUS = 113;
-constexpr int16_t GAUGE_INDICATOR_DOT_RADIUS = 5;
+constexpr int16_t GAUGE_INDICATOR_DOT_RADIUS = 8;
 constexpr float GAUGE_SWEEP_START_DEG = 135.0f;
 constexpr float GAUGE_SWEEP_DEG = 270.0f;
 constexpr float PI_F = 3.14159265f;
@@ -155,6 +155,19 @@ float gaugeShownFraction = 0.0f;
 float gaugeTargetFraction = 0.0f;
 bool gaugeTargetValid = false;
 
+// Laser tail: a short streak of dimmer dots fading out behind the moving
+// indicator. Index 0 is the newest/brightest segment (right behind the
+// head), the last index is the oldest/dimmest, about to be erased.
+// NOTE: tail dots must use the SAME radius as the head (not smaller) -
+// every recolor/erase at a given spot only repaints that exact radius, so a
+// smaller tail radius would leave a permanent ring of the larger head's old
+// paint around it.
+constexpr uint8_t GAUGE_TAIL_LENGTH = 4;
+constexpr uint16_t GAUGE_TAIL_COLORS[GAUGE_TAIL_LENGTH] = {0xD800, 0xA000, 0x6800, 0x3000};
+int16_t tailX[GAUGE_TAIL_LENGTH];
+int16_t tailY[GAUGE_TAIL_LENGTH];
+uint8_t tailLength = 0;
+
 void printLine(uint8_t row, const char *text) {
   lcd.setCursor(0, row);
   uint8_t count = 0;
@@ -238,6 +251,38 @@ void drawGaugeScale() {
   }
 }
 
+// Redraws any tick whose endpoint actually lies within reach of a dot that
+// was just erased/recolored at (cx, cy). This checks real geometry against
+// the dot's own radius instead of guessing "the nearest tick by fraction",
+// which could point at the wrong tick if a dot's tracked position ever
+// drifted even slightly from its true on-screen spot.
+void repairTicksNear(int16_t cx, int16_t cy) {
+  constexpr int32_t reach = GAUGE_INDICATOR_DOT_RADIUS + 2;
+  constexpr int32_t reachSq = reach * reach;
+  for (uint8_t tick = 0; tick < GAUGE_TICK_COUNT; ++tick) {
+    const float fraction = static_cast<float>(tick) / (GAUGE_TICK_COUNT - 1);
+    const float angle =
+        (GAUGE_SWEEP_START_DEG + fraction * GAUGE_SWEEP_DEG) * PI_F / 180.0f;
+    const int16_t innerX = GAUGE_CENTER_X +
+        static_cast<int16_t>(lroundf(cosf(angle) * GAUGE_TICK_INNER_RADIUS));
+    const int16_t innerY = GAUGE_CENTER_Y +
+        static_cast<int16_t>(lroundf(sinf(angle) * GAUGE_TICK_INNER_RADIUS));
+    const int16_t outerX = GAUGE_CENTER_X +
+        static_cast<int16_t>(lroundf(cosf(angle) * GAUGE_TICK_OUTER_RADIUS));
+    const int16_t outerY = GAUGE_CENTER_Y +
+        static_cast<int16_t>(lroundf(sinf(angle) * GAUGE_TICK_OUTER_RADIUS));
+    const int32_t dInnerX = innerX - cx;
+    const int32_t dInnerY = innerY - cy;
+    const int32_t dOuterX = outerX - cx;
+    const int32_t dOuterY = outerY - cy;
+    const bool innerClose = dInnerX * dInnerX + dInnerY * dInnerY <= reachSq;
+    const bool outerClose = dOuterX * dOuterX + dOuterY * dOuterY <= reachSq;
+    if (innerClose || outerClose) {
+      drawGaugeTick(tick);
+    }
+  }
+}
+
 float gaugeFraction(const Reading &reading) {
   float minimum;
   float maximum;
@@ -299,7 +344,6 @@ void animateGaugeIndicator(uint32_t now) {
 
   const float targetFraction =
       gaugeTargetValid ? gaugeTargetFraction : demoGaugeFraction(now);
-  const float oldFraction = gaugeShownFraction;
 
   float delta = targetFraction - gaugeShownFraction;
   if (gaugeIndicatorDrawn && fabsf(delta) < 0.0005f) {
@@ -323,19 +367,31 @@ void animateGaugeIndicator(uint32_t now) {
   }
 
   if (gaugeIndicatorDrawn) {
-    // Only patch the one or two ticks the erased dot could have touched
-    // instead of redrawing all GAUGE_TICK_COUNT lines every frame - a full
-    // scale redraw at ~50 fps is what was causing the visible flicker.
-    tft->fillCircle(lastIndicatorX, lastIndicatorY,
-                    GAUGE_INDICATOR_DOT_RADIUS, RGB565_BLACK);
-    const float exactTick = oldFraction * (GAUGE_TICK_COUNT - 1);
-    const uint8_t tickLow = static_cast<uint8_t>(exactTick);
-    const uint8_t tickHigh =
-        tickLow + 1 < GAUGE_TICK_COUNT ? tickLow + 1 : tickLow;
-    drawGaugeTick(tickLow);
-    if (tickHigh != tickLow) {
-      drawGaugeTick(tickHigh);
+    // Instead of erasing the head's old spot outright, it becomes the
+    // newest (brightest) tail segment, producing a fading comet trail.
+    if (tailLength == GAUGE_TAIL_LENGTH) {
+      // The oldest tail dot is about to be bumped off the end - that one
+      // really is erased, patching any tick its actual erased position
+      // could have touched (same trick used for the head, to avoid flicker).
+      const uint8_t oldestIndex = GAUGE_TAIL_LENGTH - 1;
+      tft->fillCircle(tailX[oldestIndex], tailY[oldestIndex],
+                      GAUGE_INDICATOR_DOT_RADIUS, RGB565_BLACK);
+      repairTicksNear(tailX[oldestIndex], tailY[oldestIndex]);
+    } else {
+      ++tailLength;
     }
+    // Shift every existing tail dot back one slot, recoloring it to the
+    // next dimmer tier in place - same pixels, so no erase/flicker risk.
+    for (uint8_t i = tailLength - 1; i > 0; --i) {
+      tailX[i] = tailX[i - 1];
+      tailY[i] = tailY[i - 1];
+      tft->fillCircle(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
+                      GAUGE_TAIL_COLORS[i]);
+    }
+    tailX[0] = lastIndicatorX;
+    tailY[0] = lastIndicatorY;
+    tft->fillCircle(tailX[0], tailY[0], GAUGE_INDICATOR_DOT_RADIUS,
+                    GAUGE_TAIL_COLORS[0]);
   }
   lastIndicatorX = x;
   lastIndicatorY = y;
@@ -370,6 +426,24 @@ void drawGauge(const Reading &reading, bool valid, bool fullRedraw) {
   // gauge changes. Value updates overwrite text with a background color so
   // nothing is blanked first, avoiding flicker.
   if (fullRedraw) {
+    // The needle's path dips into this rectangle in a few spots (ticks
+    // never do, but the dot's radius carries it slightly inside at some
+    // angles), so clearing it here could disturb a needle/tail dot the
+    // per-frame animation doesn't know was touched. Explicitly erase any
+    // currently-tracked needle/tail paint first and restart them from
+    // scratch, so nothing is left half-erased or inconsistent afterward.
+    if (gaugeIndicatorDrawn) {
+      tft->fillCircle(lastIndicatorX, lastIndicatorY, GAUGE_INDICATOR_DOT_RADIUS,
+                      RGB565_BLACK);
+      repairTicksNear(lastIndicatorX, lastIndicatorY);
+      for (uint8_t i = 0; i < tailLength; ++i) {
+        tft->fillCircle(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
+                        RGB565_BLACK);
+        repairTicksNear(tailX[i], tailY[i]);
+      }
+      gaugeIndicatorDrawn = false;
+      tailLength = 0;
+    }
     tft->fillRect(GAUGE_RECT_X, GAUGE_RECT_Y, GAUGE_RECT_W, GAUGE_RECT_H, RGB565_BLACK);
     tft->setTextColor(RGB565_WHITE, RGB565_BLACK);
     tft->setTextSize(2);
