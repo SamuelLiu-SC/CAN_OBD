@@ -155,15 +155,36 @@ float gaugeShownFraction = 0.0f;
 float gaugeTargetFraction = 0.0f;
 bool gaugeTargetValid = false;
 
-// Laser tail: a short streak of dimmer dots fading out behind the moving
-// indicator. Index 0 is the newest/brightest segment (right behind the
-// head), the last index is the oldest/dimmest, about to be erased.
+// Laser tail: a full-rainbow streak behind the moving indicator (red head,
+// then the tail completes ROYGBIV: orange, yellow, green, blue, indigo,
+// violet), fading from full brightness near the head down to dim near the
+// end, right before it's erased. Index 0 is the newest segment (right
+// behind the head), the last index is the oldest.
 // NOTE: tail dots must use the SAME radius as the head (not smaller) -
 // every recolor/erase at a given spot only repaints that exact radius, so a
 // smaller tail radius would leave a permanent ring of the larger head's old
 // paint around it.
-constexpr uint8_t GAUGE_TAIL_LENGTH = 4;
-constexpr uint16_t GAUGE_TAIL_COLORS[GAUGE_TAIL_LENGTH] = {0xD800, 0xA000, 0x6800, 0x3000};
+constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+  return (static_cast<uint16_t>(r >> 3) << 11) |
+         (static_cast<uint16_t>(g >> 2) << 5) | (b >> 3);
+}
+
+// Scales a base color's brightness (0..1) before converting to RGB565.
+constexpr uint16_t fadeColor(uint8_t r, uint8_t g, uint8_t b, float brightness) {
+  return rgb565(static_cast<uint8_t>(r * brightness),
+                static_cast<uint8_t>(g * brightness),
+                static_cast<uint8_t>(b * brightness));
+}
+
+constexpr uint8_t GAUGE_TAIL_LENGTH = 6;
+constexpr uint16_t GAUGE_TAIL_COLORS[GAUGE_TAIL_LENGTH] = {
+    fadeColor(255, 140, 0, 1.00f),   // orange
+    fadeColor(255, 255, 0, 0.85f),   // yellow
+    fadeColor(0, 255, 60, 0.70f),    // green
+    fadeColor(0, 60, 255, 0.55f),    // blue
+    fadeColor(75, 0, 180, 0.40f),    // indigo
+    fadeColor(180, 0, 211, 0.25f),   // violet
+};
 int16_t tailX[GAUGE_TAIL_LENGTH];
 int16_t tailY[GAUGE_TAIL_LENGTH];
 uint8_t tailLength = 0;
