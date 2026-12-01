@@ -46,6 +46,10 @@ constexpr float KMH_TO_MPH = 0.621371f;
 constexpr uint32_t GAUGE_ANIM_FRAME_MS = 20;
 constexpr float GAUGE_ANIM_EASE = 0.25f;
 constexpr float GAUGE_ANIM_MIN_STEP = 0.004f;
+// While no valid reading is available (CAN not connected/initialized, or no
+// response yet), the needle sweeps on its own so the round screen always has
+// something to show, like a dashboard's power-on gauge sweep.
+constexpr uint32_t GAUGE_DEMO_SWEEP_PERIOD_MS = 3000;
 constexpr uint8_t GAUGE_BUTTON_PIN = 8;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
 
@@ -105,6 +109,8 @@ uint32_t lastPollAt = 0;
 uint32_t lastGaugePollAt = 0;
 bool awaitingResponse = false;
 bool txError = false;
+bool canReady = false;
+uint32_t demoAnimStartAt = 0;
 
 // Tracks what the gauge last rendered so it only redraws when something
 // actually changes, since a full-rect TFT redraw is much slower than an LCD
@@ -132,6 +138,11 @@ void printLine(uint8_t row, const char *text) {
 }
 
 void refreshDisplay(uint32_t now) {
+  if (!canReady) {
+    printLine(0, "CAN init failed");
+    printLine(1, "TFT demo mode");
+    return;
+  }
   for (uint8_t row = 0; row < 2; ++row) {
     if (row == 1 && txError) {
       printLine(row, "CAN TX error");
@@ -221,6 +232,16 @@ void updateGaugeIndicator(const Reading &reading, bool valid) {
   }
 }
 
+// A smooth 0..1..0 sweep used whenever there's no valid reading to show, so
+// the needle keeps moving (CAN not wired, not initialized, or no response
+// yet) instead of sitting idle.
+float demoGaugeFraction(uint32_t now) {
+  const float phase = fmodf(static_cast<float>(now - demoAnimStartAt),
+                             static_cast<float>(GAUGE_DEMO_SWEEP_PERIOD_MS)) /
+      static_cast<float>(GAUGE_DEMO_SWEEP_PERIOD_MS);
+  return (sinf(phase * 2.0f * PI_F) + 1.0f) * 0.5f;
+}
+
 void animateGaugeIndicator(uint32_t now) {
   static uint32_t lastFrameAt = 0;
   if (!tftReady || now - lastFrameAt < GAUGE_ANIM_FRAME_MS) {
@@ -228,22 +249,15 @@ void animateGaugeIndicator(uint32_t now) {
   }
   lastFrameAt = now;
 
-  if (!gaugeTargetValid) {
-    if (gaugeIndicatorDrawn) {
-      tft->fillCircle(lastIndicatorX, lastIndicatorY,
-                      GAUGE_INDICATOR_DOT_RADIUS, RGB565_BLACK);
-      drawGaugeScale();
-      gaugeIndicatorDrawn = false;
-    }
-    return;
-  }
+  const float targetFraction =
+      gaugeTargetValid ? gaugeTargetFraction : demoGaugeFraction(now);
 
-  float delta = gaugeTargetFraction - gaugeShownFraction;
+  float delta = targetFraction - gaugeShownFraction;
   if (gaugeIndicatorDrawn && fabsf(delta) < 0.0005f) {
     return;
   }
   if (fabsf(delta) < GAUGE_ANIM_MIN_STEP) {
-    gaugeShownFraction = gaugeTargetFraction;
+    gaugeShownFraction = targetFraction;
   } else {
     gaugeShownFraction += delta * GAUGE_ANIM_EASE;
   }
@@ -475,19 +489,21 @@ void setup() {
     drawGaugeScale();
   }
 
-  if (!CAN.begin(CanBitRate::BR_500k)) {
+  // A failed CAN init no longer halts the sketch: the TFT still runs its
+  // demo sweep and the LCD reports the failure, so the gauge display is
+  // useful even on a bench with no vehicle/transceiver attached.
+  canReady = CAN.begin(CanBitRate::BR_500k);
+  if (!canReady) {
     printLine(0, "CAN init failed");
-    printLine(1, "Check setup");
+    printLine(1, "TFT demo mode");
     Serial.println("CAN initialization failed");
-    while (true) {
-      delay(1000);
-    }
   }
 
   // Start both schedules immediately, including when millis() is near zero.
   const uint32_t now = millis();
   lastPollAt = now - POLL_INTERVAL_MS;
   lastGaugePollAt = now - GAUGE_POLL_INTERVAL_MS;
+  demoAnimStartAt = now;
 }
 
 void loop() {
@@ -495,30 +511,32 @@ void loop() {
   updateGaugeButton(now);
   updateEncoder(now);
 
-  // Bound the work per loop even on a busy vehicle network.
-  for (uint8_t count = 0; count < 32 && CAN.available(); ++count) {
-    const CanMsg message = CAN.read();
-    if (awaitingResponse && now - requestAt <= RESPONSE_TIMEOUT_MS) {
-      processResponse(message, now);
+  if (canReady) {
+    // Bound the work per loop even on a busy vehicle network.
+    for (uint8_t count = 0; count < 32 && CAN.available(); ++count) {
+      const CanMsg message = CAN.read();
+      if (awaitingResponse && now - requestAt <= RESPONSE_TIMEOUT_MS) {
+        processResponse(message, now);
+      }
     }
-  }
 
-  if (awaitingResponse && now - requestAt > RESPONSE_TIMEOUT_MS) {
-    Serial.print("OBD response timeout, PID 0x");
-    Serial.println(readings[pendingReading].pid, HEX);
-    awaitingResponse = false;
-  }
+    if (awaitingResponse && now - requestAt > RESPONSE_TIMEOUT_MS) {
+      Serial.print("OBD response timeout, PID 0x");
+      Serial.println(readings[pendingReading].pid, HEX);
+      awaitingResponse = false;
+    }
 
-  if (!awaitingResponse && now - lastGaugePollAt >= GAUGE_POLL_INTERVAL_MS) {
-    lastGaugePollAt = now;
-    requestPid(gaugeReadingIndex, now);
-  } else if (!awaitingResponse && now - lastPollAt >= POLL_INTERVAL_MS) {
-    lastPollAt = now;
-    while (nextReading == gaugeReadingIndex) {
+    if (!awaitingResponse && now - lastGaugePollAt >= GAUGE_POLL_INTERVAL_MS) {
+      lastGaugePollAt = now;
+      requestPid(gaugeReadingIndex, now);
+    } else if (!awaitingResponse && now - lastPollAt >= POLL_INTERVAL_MS) {
+      lastPollAt = now;
+      while (nextReading == gaugeReadingIndex) {
+        nextReading = (nextReading + 1) % READING_COUNT;
+      }
+      requestPid(nextReading, now);
       nextReading = (nextReading + 1) % READING_COUNT;
     }
-    requestPid(nextReading, now);
-    nextReading = (nextReading + 1) % READING_COUNT;
   }
 
   static uint32_t lastScrollAt = 0;
