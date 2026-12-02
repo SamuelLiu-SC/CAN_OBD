@@ -6,7 +6,12 @@ on an I2C HD44780-compatible 1602 LCD. It sends standard OBD-II Mode 01 requests
 does not clear trouble codes or change vehicle settings. It is an active CAN
 device, not a passive monitor.
 
-![Project Dashboard](images/3369039b-8758-479d-9019-2007c17d3b82.jfif)
+How it started: 
+![started](images/3369039b-8758-479d-9019-2007c17d3b82.jfif)
+
+How it looks like now: 
+![now](images/4c89910b-96a9-410a-ab15-f70b04fa2a4b.jpeg)
+
 
 ## Compatibility and safety
 
