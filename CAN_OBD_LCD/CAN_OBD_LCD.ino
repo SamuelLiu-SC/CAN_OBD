@@ -1,4 +1,5 @@
 #include <Arduino_CAN.h>
+#include <EEPROM.h>
 #include <Wire.h>
 #include <math.h>
 #include <string.h>
@@ -80,38 +81,162 @@ constexpr uint32_t SCROLL_INTERVAL_MS = 2000;
 // block. Walking the chain and summing the set bits gives the total count.
 constexpr uint8_t PID_SCAN_BLOCK_COUNT = 8;
 constexpr uint32_t PID_SCAN_RESULT_DISPLAY_MS = 5000;
+// Scan results are persisted in the RA4M1's data flash (via the EEPROM API)
+// so the round display keeps looping only supported PIDs after a power cycle.
+constexpr int PID_SCAN_FLASH_ADDRESS = 0;
+constexpr uint32_t PID_SCAN_FLASH_MAGIC = 0x4F424453;  // "OBDS"
 
-enum class ValueFormat {
-  Rpm,
-  AirFlow,
-  Runtime,
-  Speed,
-  Temperature,
-  Percent
+// How a PID's data bytes (A, B, C, D, big-endian, `bytes` of them) become a
+// number: Unsigned/Signed apply  value = raw * mul / div + offset, where
+// value is stored scaled by 10^decimals (e.g. decimals=2 stores 12.34 as
+// 1234). Hex PIDs (bit-encoded status values) show the raw bytes in hex.
+// minimum/maximum are in the same scaled units and set the gauge needle's
+// range.
+enum class PidKind {
+  Unsigned,
+  Signed,
+  Hex
 };
 
 struct Reading {
   uint8_t pid;
   const char *label;
   const char *unit;
-  ValueFormat format;
+  PidKind kind;
+  uint8_t bytes;
+  uint8_t decimals;
+  int32_t mul;
+  int32_t div;
+  int32_t offset;
+  int32_t minimum;
+  int32_t maximum;
   int value;
   uint32_t updatedAt;
   bool valid;
 };
 
+#define PID_VAL(pid, label, unit, bytes, mul, div, offset, decimals, minimum, maximum) \
+  {pid, label, unit, PidKind::Unsigned, bytes, decimals, mul, div, offset, minimum, maximum, 0, 0, false}
+#define PID_SIGNED(pid, label, unit, bytes, mul, div, offset, decimals, minimum, maximum) \
+  {pid, label, unit, PidKind::Signed, bytes, decimals, mul, div, offset, minimum, maximum, 0, 0, false}
+#define PID_HEX(pid, label, bytes) \
+  {pid, label, "", PidKind::Hex, bytes, 0, 1, 1, 0, 0, 1, 0, 0, false}
+#define PID_PERCENT(pid, label) PID_VAL(pid, label, "%", 1, 100, 255, 0, 0, 0, 100)
+#define PID_TEMP(pid, label) PID_VAL(pid, label, " C", 1, 1, 1, -40, 0, -40, 215)
+// (A - 128) * 100 / 128 percent, shown with one decimal.
+#define PID_TRIM(pid, label) PID_VAL(pid, label, "%", 1, 1000, 128, -1000, 1, -1000, 992)
+// Wide-range O2 sensor: lambda = (A*256 + B) * 2 / 65536.
+#define PID_LAMBDA(pid, label) PID_VAL(pid, label, "", 2, 2000, 65536, 0, 3, 0, 2000)
+// O2 sensor voltage = A / 200 volts.
+#define PID_O2VOLT(pid, label) PID_VAL(pid, label, " V", 1, 5, 1, 0, 3, 0, 1275)
+// Catalyst temperature = (A*256 + B) / 10 - 40 degrees C.
+#define PID_CATTEMP(pid, label) PID_VAL(pid, label, " C", 2, 1, 1, -400, 1, -400, 65135)
+
+// The first LCD_READING_COUNT entries are the ones the 1602 LCD scrolls
+// through and the background poller cycles; the rest are only polled while
+// selected on the round display. Mode 01 PIDs that need multi-frame (ISO-TP)
+// responses are not included.
 Reading readings[] = {
-  {PID_RPM, "RPM", "", ValueFormat::Rpm, 0, 0, false},
-  {0x10, "MAF", " g/s", ValueFormat::AirFlow, 0, 0, false},
-  {PID_RUNTIME, "Runtime", " s", ValueFormat::Runtime, 0, 0, false},
-  {0x0D, "Speed", " km/h", ValueFormat::Speed, 0, 0, false},
-  {0x05, "Coolant", " C", ValueFormat::Temperature, 0, 0, false},
-  {0x04, "Load", "%", ValueFormat::Percent, 0, 0, false},
-  {0x11, "Throttle", "%", ValueFormat::Percent, 0, 0, false},
-  {0x0F, "Intake", " C", ValueFormat::Temperature, 0, 0, false},
-  {0x2F, "Fuel", "%", ValueFormat::Percent, 0, 0, false}
+  PID_VAL(PID_RPM, "RPM", "", 2, 1, 4, 0, 0, 0, 8000),
+  PID_VAL(0x10, "MAF", " g/s", 2, 1, 1, 0, 2, 0, 65535),
+  PID_VAL(PID_RUNTIME, "Runtime", " s", 2, 1, 1, 0, 0, 0, 65535),
+  PID_VAL(0x0D, "Speed", " km/h", 1, 1, 1, 0, 0, 0, 255),
+  PID_TEMP(0x05, "Coolant"),
+  PID_PERCENT(0x04, "Load"),
+  PID_PERCENT(0x11, "Throttle"),
+  PID_TEMP(0x0F, "Intake"),
+  PID_PERCENT(0x2F, "Fuel"),
+
+  PID_HEX(0x01, "Monitor", 4),
+  PID_HEX(0x03, "Fuel Sys", 2),
+  PID_TRIM(0x06, "STFT B1"),
+  PID_TRIM(0x07, "LTFT B1"),
+  PID_TRIM(0x08, "STFT B2"),
+  PID_TRIM(0x09, "LTFT B2"),
+  PID_VAL(0x0A, "Fuel Press", " kPa", 1, 3, 1, 0, 0, 0, 765),
+  PID_VAL(0x0B, "MAP", " kPa", 1, 1, 1, 0, 0, 0, 255),
+  PID_VAL(0x0E, "Timing Adv", " deg", 1, 5, 1, -640, 1, -640, 635),
+  PID_HEX(0x12, "Sec Air", 1),
+  PID_HEX(0x13, "O2 Present", 1),
+  PID_O2VOLT(0x14, "O2 B1S1"),
+  PID_O2VOLT(0x15, "O2 B1S2"),
+  PID_O2VOLT(0x16, "O2 B1S3"),
+  PID_O2VOLT(0x17, "O2 B1S4"),
+  PID_O2VOLT(0x18, "O2 B2S1"),
+  PID_O2VOLT(0x19, "O2 B2S2"),
+  PID_O2VOLT(0x1A, "O2 B2S3"),
+  PID_O2VOLT(0x1B, "O2 B2S4"),
+  PID_HEX(0x1C, "OBD Std", 1),
+  PID_HEX(0x1D, "O2 Present 2", 1),
+  PID_HEX(0x1E, "Aux Input", 1),
+  PID_VAL(0x21, "MIL Dist", " km", 2, 1, 1, 0, 0, 0, 65535),
+  PID_VAL(0x22, "Rail Press", " kPa", 2, 79, 1, 0, 3, 0, 5177265),
+  PID_VAL(0x23, "Rail Gauge", " kPa", 2, 10, 1, 0, 0, 0, 655350),
+  PID_LAMBDA(0x24, "Lam B1S1"),
+  PID_LAMBDA(0x25, "Lam B1S2"),
+  PID_LAMBDA(0x26, "Lam B1S3"),
+  PID_LAMBDA(0x27, "Lam B1S4"),
+  PID_LAMBDA(0x28, "Lam B2S1"),
+  PID_LAMBDA(0x29, "Lam B2S2"),
+  PID_LAMBDA(0x2A, "Lam B2S3"),
+  PID_LAMBDA(0x2B, "Lam B2S4"),
+  PID_PERCENT(0x2C, "EGR Cmd"),
+  PID_TRIM(0x2D, "EGR Error"),
+  PID_PERCENT(0x2E, "Purge Cmd"),
+  PID_VAL(0x30, "Warm-ups", "", 1, 1, 1, 0, 0, 0, 255),
+  PID_VAL(0x31, "Clr Dist", " km", 2, 1, 1, 0, 0, 0, 65535),
+  PID_SIGNED(0x32, "Evap Press", " Pa", 2, 25, 1, 0, 2, -819200, 819175),
+  PID_VAL(0x33, "Baro", " kPa", 1, 1, 1, 0, 0, 0, 255),
+  PID_LAMBDA(0x34, "Lam2 B1S1"),
+  PID_LAMBDA(0x35, "Lam2 B1S2"),
+  PID_LAMBDA(0x36, "Lam2 B1S3"),
+  PID_LAMBDA(0x37, "Lam2 B1S4"),
+  PID_LAMBDA(0x38, "Lam2 B2S1"),
+  PID_LAMBDA(0x39, "Lam2 B2S2"),
+  PID_LAMBDA(0x3A, "Lam2 B2S3"),
+  PID_LAMBDA(0x3B, "Lam2 B2S4"),
+  PID_CATTEMP(0x3C, "Cat B1S1"),
+  PID_CATTEMP(0x3D, "Cat B2S1"),
+  PID_CATTEMP(0x3E, "Cat B1S2"),
+  PID_CATTEMP(0x3F, "Cat B2S2"),
+  PID_HEX(0x41, "Monitor DC", 4),
+  PID_VAL(0x42, "Ctrl Volt", " V", 2, 1, 1, 0, 3, 0, 16000),
+  PID_VAL(0x43, "Abs Load", "%", 2, 100, 255, 0, 0, 0, 200),
+  PID_VAL(0x44, "Cmd Equiv", "", 2, 2000, 65536, 0, 3, 0, 2000),
+  PID_PERCENT(0x45, "Rel Throttle"),
+  PID_TEMP(0x46, "Ambient"),
+  PID_PERCENT(0x47, "Abs Thr B"),
+  PID_PERCENT(0x48, "Abs Thr C"),
+  PID_PERCENT(0x49, "Pedal D"),
+  PID_PERCENT(0x4A, "Pedal E"),
+  PID_PERCENT(0x4B, "Pedal F"),
+  PID_PERCENT(0x4C, "Thr Cmd"),
+  PID_VAL(0x4D, "MIL Time", " min", 2, 1, 1, 0, 0, 0, 65535),
+  PID_VAL(0x4E, "Clr Time", " min", 2, 1, 1, 0, 0, 0, 65535),
+  PID_VAL(0x50, "Max MAF", " g/s", 1, 10, 1, 0, 0, 0, 2550),
+  PID_HEX(0x51, "Fuel Type", 1),
+  PID_PERCENT(0x52, "Ethanol"),
+  PID_VAL(0x53, "Abs Evap", " kPa", 2, 5, 1, 0, 3, 0, 327675),
+  PID_SIGNED(0x54, "Evap Press 2", " Pa", 2, 1, 1, 0, 0, -32767, 32768),
+  PID_TRIM(0x55, "O2 ST B1B3"),
+  PID_TRIM(0x56, "O2 LT B1B3"),
+  PID_TRIM(0x57, "O2 ST B2B4"),
+  PID_TRIM(0x58, "O2 LT B2B4"),
+  PID_VAL(0x59, "Rail Abs", " kPa", 2, 10, 1, 0, 0, 0, 655350),
+  PID_PERCENT(0x5A, "Pedal Rel"),
+  PID_PERCENT(0x5B, "Hybrid Batt"),
+  PID_TEMP(0x5C, "Oil Temp"),
+  PID_VAL(0x5D, "Inj Timing", " deg", 2, 100, 128, -21000, 2, -21000, 30163),
+  PID_VAL(0x5E, "Fuel Rate", " L/h", 2, 5, 1, 0, 2, 0, 327675),
+  PID_HEX(0x5F, "Emissions", 1),
+  PID_VAL(0x61, "Drv Torque", "%", 1, 1, 1, -125, 0, -125, 130),
+  PID_VAL(0x62, "Act Torque", "%", 1, 1, 1, -125, 0, -125, 130),
+  PID_VAL(0x63, "Ref Torque", " Nm", 2, 1, 1, 0, 0, 0, 65535),
+  PID_VAL(0xA2, "Cyl Fuel", " mg", 2, 100, 32, 0, 2, 0, 204797),
+  PID_VAL(0xA6, "Odometer", " mi", 4, 621371, 1000000, 0, 1, 0, 10000000)
 };
 constexpr size_t READING_COUNT = sizeof(readings) / sizeof(readings[0]);
+constexpr size_t LCD_READING_COUNT = 9;
 size_t nextReading = 0;
 size_t pendingReading = 0;
 size_t topRow = 0;
@@ -141,6 +266,14 @@ uint32_t pidScanResultShownAt = 0;
 uint32_t pidSupportBitmap[PID_SCAN_BLOCK_COUNT] = {0};
 uint8_t pidScanBlocksCompleted = 0;
 bool pidScanHasResults = false;
+
+struct PidScanFlashRecord {
+  uint32_t magic;
+  uint32_t bitmaps[PID_SCAN_BLOCK_COUNT];
+  uint8_t blocksCompleted;
+  uint8_t reserved[3];
+  uint32_t checksum;
+};
 
 // Tracks what the gauge last rendered so it only redraws when something
 // actually changes, since a full-rect TFT redraw is much slower than an LCD
@@ -201,6 +334,35 @@ void printLine(uint8_t row, const char *text) {
   }
 }
 
+// Formats a reading's stored value as text. The gauge shows speed in mph
+// (convertSpeed); the LCD keeps km/h.
+void formatValue(const Reading &reading, char *out, size_t size,
+                 bool convertSpeed) {
+  if (reading.kind == PidKind::Hex) {
+    snprintf(out, size, "%0*lX", reading.bytes * 2,
+             static_cast<unsigned long>(static_cast<uint32_t>(reading.value)));
+    return;
+  }
+  if (convertSpeed && reading.pid == 0x0D) {
+    snprintf(out, size, "%ld",
+             static_cast<long>(lroundf(reading.value * KMH_TO_MPH)));
+    return;
+  }
+  if (reading.decimals == 0) {
+    snprintf(out, size, "%ld", static_cast<long>(reading.value));
+    return;
+  }
+  int32_t scale = 1;
+  for (uint8_t i = 0; i < reading.decimals; ++i) {
+    scale *= 10;
+  }
+  const int64_t magnitude = reading.value < 0 ? -static_cast<int64_t>(reading.value)
+                                              : reading.value;
+  snprintf(out, size, "%s%ld.%0*ld", reading.value < 0 ? "-" : "",
+           static_cast<long>(magnitude / scale), reading.decimals,
+           static_cast<long>(magnitude % scale));
+}
+
 void refreshDisplay(uint32_t now) {
   if (!canReady) {
     printLine(0, "CAN init failed");
@@ -226,16 +388,13 @@ void refreshDisplay(uint32_t now) {
       printLine(row, "CAN TX error");
       continue;
     }
-    const Reading &reading = readings[(topRow + row) % READING_COUNT];
+    const Reading &reading = readings[(topRow + row) % LCD_READING_COUNT];
     char line[17];
     if (reading.valid && now - reading.updatedAt <= VALUE_TIMEOUT_MS) {
-      if (reading.format == ValueFormat::AirFlow) {
-        snprintf(line, sizeof(line), "%s: %d.%02d%s", reading.label,
-                 reading.value / 100, reading.value % 100, reading.unit);
-      } else {
-        snprintf(line, sizeof(line), "%s: %d%s", reading.label, reading.value,
-                 reading.unit);
-      }
+      char valueText[16];
+      formatValue(reading, valueText, sizeof(valueText), false);
+      snprintf(line, sizeof(line), "%s: %s%s", reading.label, valueText,
+               reading.unit);
     } else {
       snprintf(line, sizeof(line), "%s: --%s", reading.label, reading.unit);
     }
@@ -310,34 +469,11 @@ void repairTicksNear(int16_t cx, int16_t cy) {
 }
 
 float gaugeFraction(const Reading &reading) {
-  float minimum;
-  float maximum;
-  switch (reading.format) {
-    case ValueFormat::Rpm:
-      minimum = 0.0f;
-      maximum = 8000.0f;
-      break;
-    case ValueFormat::AirFlow:
-      minimum = 0.0f;
-      maximum = 65535.0f;
-      break;
-    case ValueFormat::Runtime:
-      minimum = 0.0f;
-      maximum = 65535.0f;
-      break;
-    case ValueFormat::Speed:
-      minimum = 0.0f;
-      maximum = 255.0f;
-      break;
-    case ValueFormat::Temperature:
-      minimum = -40.0f;
-      maximum = 215.0f;
-      break;
-    case ValueFormat::Percent:
-      minimum = 0.0f;
-      maximum = 100.0f;
-      break;
+  if (reading.kind == PidKind::Hex) {
+    return 0.0f;
   }
+  const float minimum = static_cast<float>(reading.minimum);
+  const float maximum = static_cast<float>(reading.maximum);
   const float fraction = (reading.value - minimum) / (maximum - minimum);
   return fraction < 0.0f ? 0.0f : (fraction > 1.0f ? 1.0f : fraction);
 }
@@ -443,24 +579,13 @@ void drawGauge(const Reading &reading, bool valid, bool fullRedraw) {
   static size_t lastValueLen = 0;
   updateGaugeIndicator(reading, valid);
 
-  int displayValue = reading.value;
-  const char *displayUnit = reading.unit;
-  if (reading.format == ValueFormat::Speed) {
-    displayValue = static_cast<int>(lroundf(reading.value * KMH_TO_MPH));
-    displayUnit = " mph";
-  }
-
-  char valueText[12];
+  char valueText[16];
   if (valid) {
-    if (reading.format == ValueFormat::AirFlow) {
-      snprintf(valueText, sizeof(valueText), "%d.%02d", reading.value / 100,
-               reading.value % 100);
-    } else {
-      snprintf(valueText, sizeof(valueText), "%d", displayValue);
-    }
+    formatValue(reading, valueText, sizeof(valueText), true);
   } else {
     snprintf(valueText, sizeof(valueText), "--");
   }
+  const char *displayUnit = reading.pid == 0x0D ? " mph" : reading.unit;
 
   // Only the static label/unit need a full clear, and only when the selected
   // gauge changes. Value updates overwrite text with a background color so
@@ -504,7 +629,10 @@ void drawGauge(const Reading &reading, bool valid, bool fullRedraw) {
     lastValueLen = valueLen;
   }
   tft->setTextColor(RGB565_WHITE, RGB565_BLACK);
-  tft->setTextSize(5);
+  // Longer values (e.g. an odometer or hex status bytes) drop to a smaller
+  // font so they still fit the 180 px wide gauge area; the width change
+  // already triggers the band clear above.
+  tft->setTextSize(valueLen <= 6 ? 5 : (valueLen <= 10 ? 3 : 2));
   gaugeCenterPrint(valueText, GAUGE_VALUE_Y);
 }
 
@@ -541,14 +669,12 @@ void updateGaugeButton(uint32_t now) {
   if (now - lastChangeAt >= BUTTON_DEBOUNCE_MS && reading != buttonState) {
     buttonState = reading;
     if (buttonState == LOW) {
-      gaugeReadingIndex = (gaugeReadingIndex + 1) % READING_COUNT;
+      stepGaugeReading(true);
     }
   }
 }
 
 // Tells whether a PID was confirmed supported by the last completed scan.
-// Before any scan has run, everything is treated as supported so behavior
-// is unchanged (the encoder/button simply step through all of readings[]).
 bool isPidSupported(uint8_t pid) {
   if (!pidScanHasResults) {
     return true;
@@ -564,21 +690,78 @@ bool isPidSupported(uint8_t pid) {
   return (pidSupportBitmap[block] & mask) != 0;
 }
 
-// Moves gaugeReadingIndex to the next (or previous) entry that the last scan
-// confirmed as supported, wrapping around and skipping unsupported ones. If
-// none qualify (or no scan has run), this just steps by one as before.
+// What the encoder/button can select on the round display: every scanned
+// PID that readings[] knows how to decode, or, before any scan has run,
+// just the original LCD_READING_COUNT readings.
+bool isGaugeSelectable(size_t index) {
+  if (!pidScanHasResults) {
+    return index < LCD_READING_COUNT;
+  }
+  return isPidSupported(readings[index].pid);
+}
+
+// Moves gaugeReadingIndex to the next (or previous) selectable entry,
+// wrapping around and skipping the rest. If none qualify, it cycles through
+// the LCD readings instead.
 void stepGaugeReading(bool forward) {
   size_t index = gaugeReadingIndex;
   for (size_t attempts = 0; attempts < READING_COUNT; ++attempts) {
     index = forward ? (index + 1) % READING_COUNT
                      : (index + READING_COUNT - 1) % READING_COUNT;
-    if (isPidSupported(readings[index].pid)) {
+    if (isGaugeSelectable(index)) {
       gaugeReadingIndex = index;
       return;
     }
   }
-  gaugeReadingIndex = forward ? (gaugeReadingIndex + 1) % READING_COUNT
-                              : (gaugeReadingIndex + READING_COUNT - 1) % READING_COUNT;
+  gaugeReadingIndex = forward ? (gaugeReadingIndex + 1) % LCD_READING_COUNT
+                              : (gaugeReadingIndex + LCD_READING_COUNT - 1) % LCD_READING_COUNT;
+}
+
+// Makes sure the gauge is showing a selectable reading once scan results
+// exist, without disturbing it when nothing in readings[] qualifies.
+void ensureGaugeReadingSupported() {
+  for (size_t i = 0; i < READING_COUNT; ++i) {
+    if (isGaugeSelectable(i)) {
+      if (!isGaugeSelectable(gaugeReadingIndex)) {
+        gaugeReadingIndex = i;
+      }
+      return;
+    }
+  }
+}
+
+uint32_t pidScanRecordChecksum(const PidScanFlashRecord &record) {
+  uint32_t sum = record.magic ^ record.blocksCompleted;
+  for (uint8_t i = 0; i < PID_SCAN_BLOCK_COUNT; ++i) {
+    sum = (sum * 31U) + record.bitmaps[i];
+  }
+  return sum;
+}
+
+void savePidScanResults() {
+  PidScanFlashRecord record = {};
+  record.magic = PID_SCAN_FLASH_MAGIC;
+  memcpy(record.bitmaps, pidSupportBitmap, sizeof(record.bitmaps));
+  record.blocksCompleted = pidScanBlocksCompleted;
+  record.checksum = pidScanRecordChecksum(record);
+  EEPROM.put(PID_SCAN_FLASH_ADDRESS, record);
+  Serial.println("PID scan results saved to flash");
+}
+
+void loadPidScanResults() {
+  PidScanFlashRecord record;
+  EEPROM.get(PID_SCAN_FLASH_ADDRESS, record);
+  if (record.magic != PID_SCAN_FLASH_MAGIC ||
+      record.blocksCompleted == 0 ||
+      record.blocksCompleted > PID_SCAN_BLOCK_COUNT ||
+      record.checksum != pidScanRecordChecksum(record)) {
+    return;
+  }
+  memcpy(pidSupportBitmap, record.bitmaps, sizeof(pidSupportBitmap));
+  pidScanBlocksCompleted = record.blocksCompleted;
+  pidScanHasResults = true;
+  ensureGaugeReadingSupported();
+  Serial.println("Loaded PID scan results from flash");
 }
 
 // Decodes quadrature steps on the falling edge of CLK: DT's level at that
@@ -631,6 +814,18 @@ uint8_t countSetBits(uint32_t value) {
   return count;
 }
 
+void finishPidScan(uint32_t now) {
+  pidScanAwaitingResponse = false;
+  pidScanState = PidScanState::ShowingResult;
+  pidScanResultShownAt = now;
+  // Only persist if this scan got at least one block; a scan that got no
+  // response at all must not wipe previously saved results.
+  if (pidScanBlock > 0) {
+    ensureGaugeReadingSupported();
+    savePidScanResults();
+  }
+}
+
 void requestPidSupportBlock(uint32_t now) {
   const uint8_t pid = pidScanBlock * 0x20;
   const uint8_t data[8] = {0x02, 0x01, pid, 0, 0, 0, 0, 0};
@@ -639,8 +834,7 @@ void requestPidSupportBlock(uint32_t now) {
   if (result < 0) {
     Serial.print("PID scan request failed: ");
     Serial.println(result);
-    pidScanState = PidScanState::ShowingResult;
-    pidScanResultShownAt = now;
+    finishPidScan(now);
     return;
   }
   pidScanRequestAt = now;
@@ -675,8 +869,7 @@ void processPidScanResponse(const CanMsg &message, uint32_t now) {
   pidScanBlocksCompleted = pidScanBlock;
   pidScanHasResults = true;
   if (!hasNextBlock || pidScanBlock >= PID_SCAN_BLOCK_COUNT) {
-    pidScanState = PidScanState::ShowingResult;
-    pidScanResultShownAt = now;
+    finishPidScan(now);
   }
 }
 
@@ -685,9 +878,7 @@ void updatePidScan(uint32_t now) {
     if (pidScanAwaitingResponse) {
       if (now - pidScanRequestAt > RESPONSE_TIMEOUT_MS) {
         Serial.println("PID scan response timeout, stopping scan");
-        pidScanAwaitingResponse = false;
-        pidScanState = PidScanState::ShowingResult;
-        pidScanResultShownAt = now;
+        finishPidScan(now);
       }
     } else if (!awaitingResponse) {
       // Wait for any in-flight normal reading request to finish first so
@@ -733,37 +924,34 @@ void processResponse(const CanMsg &message, uint32_t now) {
   }
 
   Reading &reading = readings[pendingReading];
-  switch (reading.format) {
-    case ValueFormat::Rpm:
-      if (payloadLength < 4) {
-        return;
+  if (payloadLength < 2 + reading.bytes) {
+    return;
+  }
+
+  uint32_t raw = 0;
+  for (uint8_t i = 0; i < reading.bytes; ++i) {
+    raw = (raw << 8) | message.data[3 + i];
+  }
+  if (reading.kind == PidKind::Hex) {
+    reading.value = static_cast<int>(raw);
+  } else {
+    int64_t signedRaw = raw;
+    if (reading.kind == PidKind::Signed) {
+      if (reading.bytes == 1) {
+        signedRaw = static_cast<int8_t>(raw);
+      } else if (reading.bytes == 2) {
+        signedRaw = static_cast<int16_t>(raw);
+      } else {
+        signedRaw = static_cast<int32_t>(raw);
       }
-      reading.value = (static_cast<unsigned int>(message.data[3]) * 256U +
-                       message.data[4]) / 4U;
-      break;
-    case ValueFormat::AirFlow:
-      if (payloadLength < 4) {
-        return;
-      }
-      reading.value = static_cast<unsigned int>(message.data[3]) * 256U +
-                      message.data[4];
-      break;
-    case ValueFormat::Runtime:
-      if (payloadLength < 4) {
-        return;
-      }
-      reading.value = static_cast<unsigned int>(message.data[3]) * 256U +
-                      message.data[4];
-      break;
-    case ValueFormat::Speed:
-      reading.value = message.data[3];
-      break;
-    case ValueFormat::Temperature:
-      reading.value = static_cast<int>(message.data[3]) - 40;
-      break;
-    case ValueFormat::Percent:
-      reading.value = static_cast<unsigned int>(message.data[3]) * 100U / 255U;
-      break;
+    }
+    int64_t scaled = signedRaw * reading.mul / reading.div + reading.offset;
+    if (scaled > INT32_MAX) {
+      scaled = INT32_MAX;
+    } else if (scaled < INT32_MIN) {
+      scaled = INT32_MIN;
+    }
+    reading.value = static_cast<int>(scaled);
   }
   reading.updatedAt = now;
   reading.valid = true;
@@ -776,6 +964,7 @@ void setup() {
   pinMode(ENCODER_CLK_PIN, INPUT_PULLUP);
   pinMode(ENCODER_DT_PIN, INPUT_PULLUP);
   pinMode(ENCODER_SW_PIN, INPUT_PULLUP);
+  loadPidScanResults();
   const int lcdStatus = lcd.begin(16, 2);
   if (lcdStatus != 0) {
     Serial.print("LCD initialization failed: ");
@@ -852,10 +1041,10 @@ void loop() {
       } else if (!awaitingResponse && now - lastPollAt >= POLL_INTERVAL_MS) {
         lastPollAt = now;
         while (nextReading == gaugeReadingIndex) {
-          nextReading = (nextReading + 1) % READING_COUNT;
+          nextReading = (nextReading + 1) % LCD_READING_COUNT;
         }
         requestPid(nextReading, now);
-        nextReading = (nextReading + 1) % READING_COUNT;
+        nextReading = (nextReading + 1) % LCD_READING_COUNT;
       }
     }
   }
@@ -863,7 +1052,7 @@ void loop() {
   static uint32_t lastScrollAt = 0;
   if (now - lastScrollAt >= SCROLL_INTERVAL_MS) {
     lastScrollAt = now;
-    topRow = (topRow + 1) % READING_COUNT;
+    topRow = (topRow + 1) % LCD_READING_COUNT;
   }
 
   animateGaugeIndicator(now);
