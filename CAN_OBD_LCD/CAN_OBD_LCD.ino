@@ -38,6 +38,13 @@ constexpr int16_t GAUGE_RECT_H = 140;
 constexpr int16_t GAUGE_LABEL_Y = 65;
 constexpr int16_t GAUGE_VALUE_Y = 105;
 constexpr int16_t GAUGE_UNIT_Y = 165;
+// The tick sweep (135 deg start, 270 deg sweep) leaves a gap centered on
+// straight-down (90 deg) with no ticks or needle travel, right below the
+// gauge rect - an uncluttered spot for the "n/N" selected-PID indicator.
+constexpr int16_t GAUGE_PID_INDEX_X = 60;
+constexpr int16_t GAUGE_PID_INDEX_Y = 200;
+constexpr int16_t GAUGE_PID_INDEX_W = 120;
+constexpr int16_t GAUGE_PID_INDEX_H = 20;
 constexpr uint8_t GAUGE_TICK_COUNT = 13;
 constexpr int16_t GAUGE_TICK_INNER_RADIUS = 114;
 constexpr int16_t GAUGE_TICK_OUTER_RADIUS = 119;
@@ -730,6 +737,54 @@ void ensureGaugeReadingSupported() {
   }
 }
 
+// Draws "n/N" (n = 1-based position of the current gauge PID among all
+// currently selectable PIDs, in readings[] order; N = how many are
+// selectable) in the gap the tick sweep leaves below the gauge. Redraws
+// only when either number changes, and only re-clears the band when the
+// printed text's width (character count) changes, matching the
+// flicker-avoidance approach used for the gauge value band.
+void updateGaugePidIndicator() {
+  if (!tftReady) {
+    return;
+  }
+  static size_t lastOrdinal = 0;
+  static size_t lastTotal = 0;
+  static size_t lastTextLen = 0;
+  static bool initialized = false;
+
+  size_t ordinal = 0;
+  size_t total = 0;
+  for (size_t i = 0; i < READING_COUNT; ++i) {
+    if (!isGaugeSelectable(i)) {
+      continue;
+    }
+    ++total;
+    if (i <= gaugeReadingIndex) {
+      ordinal = total;
+    }
+  }
+
+  if (initialized && ordinal == lastOrdinal && total == lastTotal) {
+    return;
+  }
+  initialized = true;
+  lastOrdinal = ordinal;
+  lastTotal = total;
+
+  char text[12];
+  snprintf(text, sizeof(text), "%u/%u", static_cast<unsigned>(ordinal),
+           static_cast<unsigned>(total));
+  const size_t textLen = strlen(text);
+  if (textLen != lastTextLen) {
+    tft->fillRect(GAUGE_PID_INDEX_X, GAUGE_PID_INDEX_Y, GAUGE_PID_INDEX_W,
+                  GAUGE_PID_INDEX_H, RGB565_BLACK);
+    lastTextLen = textLen;
+  }
+  tft->setTextColor(RGB565_WHITE, RGB565_BLACK);
+  tft->setTextSize(2);
+  gaugeCenterPrint(text, GAUGE_PID_INDEX_Y);
+}
+
 uint32_t pidScanRecordChecksum(const PidScanFlashRecord &record) {
   uint32_t sum = record.magic ^ record.blocksCompleted;
   for (uint8_t i = 0; i < PID_SCAN_BLOCK_COUNT; ++i) {
@@ -1070,5 +1125,6 @@ void loop() {
     lastDisplayAt = now;
     refreshDisplay(now);
     updateGauge(now);
+    updateGaugePidIndicator();
   }
 }
