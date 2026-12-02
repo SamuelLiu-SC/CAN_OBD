@@ -69,7 +69,7 @@ constexpr uint32_t ENCODER_DEBOUNCE_MS = 2;
 constexpr uint32_t REQUEST_ID = 0x7DF;
 constexpr uint8_t PID_RPM = 0x0C;
 constexpr uint8_t PID_RUNTIME = 0x1F;
-constexpr uint32_t GAUGE_POLL_INTERVAL_MS = 500;
+constexpr uint32_t GAUGE_POLL_INTERVAL_MS = 250;
 constexpr uint32_t POLL_INTERVAL_MS = 1000;
 constexpr uint32_t RESPONSE_TIMEOUT_MS = 750;
 constexpr uint32_t VALUE_TIMEOUT_MS = 15000;
@@ -237,7 +237,7 @@ Reading readings[] = {
 };
 constexpr size_t READING_COUNT = sizeof(readings) / sizeof(readings[0]);
 constexpr size_t LCD_READING_COUNT = 9;
-size_t nextReading = 0;
+uint8_t lcdPollRow = 0;
 size_t pendingReading = 0;
 size_t topRow = 0;
 size_t gaugeReadingIndex = 3;
@@ -479,7 +479,7 @@ float gaugeFraction(const Reading &reading) {
 }
 
 // The indicator eases toward its target a little each frame instead of
-// jumping, so it glides between the 500 ms readings.
+// jumping, so it glides between the 250 ms readings.
 void updateGaugeIndicator(const Reading &reading, bool valid) {
   gaugeTargetValid = valid;
   if (valid) {
@@ -1034,17 +1034,25 @@ void loop() {
     // Normal reading polls are paused while a PID scan is in progress (or
     // its result is being shown), so they don't contend with the scan's
     // own requests/responses on the bus.
+    // Only PIDs that are currently on screen are requested: the gauge's PID
+    // (when the TFT is working) and the two PIDs on the LCD rows.
     if (pidScanState == PidScanState::Idle) {
-      if (!awaitingResponse && now - lastGaugePollAt >= GAUGE_POLL_INTERVAL_MS) {
+      if (tftReady && !awaitingResponse &&
+          now - lastGaugePollAt >= GAUGE_POLL_INTERVAL_MS) {
         lastGaugePollAt = now;
         requestPid(gaugeReadingIndex, now);
       } else if (!awaitingResponse && now - lastPollAt >= POLL_INTERVAL_MS) {
         lastPollAt = now;
-        while (nextReading == gaugeReadingIndex) {
-          nextReading = (nextReading + 1) % LCD_READING_COUNT;
+        // Alternate between the two visible LCD rows, skipping a row the
+        // gauge is already polling more often.
+        for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+          const size_t index = (topRow + lcdPollRow) % LCD_READING_COUNT;
+          lcdPollRow ^= 1;
+          if (!(tftReady && index == gaugeReadingIndex)) {
+            requestPid(index, now);
+            break;
+          }
         }
-        requestPid(nextReading, now);
-        nextReading = (nextReading + 1) % LCD_READING_COUNT;
       }
     }
   }

@@ -123,8 +123,9 @@ stops before starting CAN. Check the I2C wiring, power, contrast and supported
 backpack type; the library's `I2CexpDiag` example can help diagnose the display.
 
 The two LCD rows automatically scroll down one value every two seconds,
-wrapping back to RPM after fuel level. The LCD readings other than the one on
-the gauge are requested sequentially, one per second.
+wrapping back to RPM after fuel level. Only PIDs currently on screen are
+requested: the two visible LCD rows alternate once per second, and the gauge's
+PID is requested every 250 ms.
 Temperatures are in Celsius; percentages are truncated to whole numbers.
 A timeout is logged to Serial after 750 ms. CAN initialization
 failure is shown on the LCD; transmit failures are logged and shown as
@@ -136,7 +137,7 @@ engine is running; follow the vehicle and test equipment safety instructions.
 ## Round display gauge
 
 The round display shows one PID at a time as a large value with a rainbow-tailed
-needle, and requests it every 500 ms. Turn the rotary encoder (or press the
+needle, and requests it every 250 ms. Turn the rotary encoder (or press the
 button on D8) to select the next or previous PID. Vehicle speed is shown in
 mph, and the odometer, distance with MIL on and distance since codes cleared
 are shown in miles; other PIDs use the units on screen. Status PIDs that are
