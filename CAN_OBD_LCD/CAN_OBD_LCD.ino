@@ -45,6 +45,12 @@ constexpr int16_t GAUGE_PID_INDEX_X = 60;
 constexpr int16_t GAUGE_PID_INDEX_Y = 200;
 constexpr int16_t GAUGE_PID_INDEX_W = 120;
 constexpr int16_t GAUGE_PID_INDEX_H = 20;
+// Reading-picker menu: rotating the encoder swaps the gauge for a vertical,
+// up/down-scrolling list of reading names (an odd count so one lands dead
+// center), then reverts to the normal value view a bit after the last turn.
+constexpr uint8_t GAUGE_MENU_VISIBLE_COUNT = 5;
+constexpr int16_t GAUGE_MENU_ROW_HEIGHT = GAUGE_RECT_H / GAUGE_MENU_VISIBLE_COUNT;
+constexpr uint32_t GAUGE_MENU_TIMEOUT_MS = 1500;
 constexpr uint8_t GAUGE_TICK_COUNT = 13;
 constexpr int16_t GAUGE_TICK_INNER_RADIUS = 114;
 constexpr int16_t GAUGE_TICK_OUTER_RADIUS = 119;
@@ -282,6 +288,16 @@ struct PidScanFlashRecord {
   uint32_t checksum;
 };
 
+// The round screen alternates between showing the selected reading's value
+// (the normal gauge) and, briefly while the encoder is being turned, the
+// reading-picker menu (see GAUGE_MENU_TIMEOUT_MS / drawGaugeMenu()).
+enum class GaugeMode : uint8_t {
+  Value,
+  Menu
+};
+GaugeMode gaugeMode = GaugeMode::Value;
+uint32_t gaugeMenuLastActivityAt = 0;
+
 // Tracks what the gauge last rendered so it only redraws when something
 // actually changes, since a full-rect TFT redraw is much slower than an LCD
 // row update.
@@ -504,9 +520,37 @@ float demoGaugeFraction(uint32_t now) {
   return (sinf(phase * 2.0f * PI_F) + 1.0f) * 0.5f;
 }
 
+// Erases the needle dot and its whole comet tail (if drawn), patching any
+// tick that erase touched. Shared by the gauge-switch full redraw and by
+// entering the reading-picker menu, so the needle never sits frozen in view
+// (or half-erased) while something else is being drawn over the gauge.
+void eraseGaugeIndicator() {
+  if (!gaugeIndicatorDrawn) {
+    return;
+  }
+  tft->startWrite();
+  tft->writeFillEllipseHelper(lastIndicatorX, lastIndicatorY,
+                              GAUGE_INDICATOR_DOT_RADIUS,
+                              GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_BLACK);
+  repairTicksNear(lastIndicatorX, lastIndicatorY);
+  for (uint8_t i = 0; i < tailLength; ++i) {
+    tft->writeFillEllipseHelper(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
+                                GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_BLACK);
+    repairTicksNear(tailX[i], tailY[i]);
+  }
+  tft->endWrite();
+  gaugeIndicatorDrawn = false;
+  tailLength = 0;
+}
+
 void animateGaugeIndicator(uint32_t now) {
   static uint32_t lastFrameAt = 0;
-  if (!tftReady || now - lastFrameAt < GAUGE_ANIM_FRAME_MS) {
+  // Frozen while the reading-picker menu is up: there's no "current value"
+  // sweep to show, and the needle's ring mostly sits outside the menu's
+  // text area anyway, so letting it keep animating underneath would just be
+  // a distraction (and a pointless redraw) while the user is picking.
+  if (!tftReady || gaugeMode != GaugeMode::Value ||
+      now - lastFrameAt < GAUGE_ANIM_FRAME_MS) {
     return;
   }
   lastFrameAt = now;
@@ -604,21 +648,7 @@ void drawGauge(const Reading &reading, bool valid, bool fullRedraw) {
     // per-frame animation doesn't know was touched. Explicitly erase any
     // currently-tracked needle/tail paint first and restart them from
     // scratch, so nothing is left half-erased or inconsistent afterward.
-    if (gaugeIndicatorDrawn) {
-      tft->startWrite();
-      tft->writeFillEllipseHelper(lastIndicatorX, lastIndicatorY,
-                                  GAUGE_INDICATOR_DOT_RADIUS,
-                                  GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_BLACK);
-      repairTicksNear(lastIndicatorX, lastIndicatorY);
-      for (uint8_t i = 0; i < tailLength; ++i) {
-        tft->writeFillEllipseHelper(tailX[i], tailY[i], GAUGE_INDICATOR_DOT_RADIUS,
-                                    GAUGE_INDICATOR_DOT_RADIUS, 3, 0, RGB565_BLACK);
-        repairTicksNear(tailX[i], tailY[i]);
-      }
-      tft->endWrite();
-      gaugeIndicatorDrawn = false;
-      tailLength = 0;
-    }
+    eraseGaugeIndicator();
     tft->fillRect(GAUGE_RECT_X, GAUGE_RECT_Y, GAUGE_RECT_W, GAUGE_RECT_H, RGB565_BLACK);
     tft->setTextColor(RGB565_WHITE, RGB565_BLACK);
     tft->setTextSize(2);
@@ -644,7 +674,7 @@ void drawGauge(const Reading &reading, bool valid, bool fullRedraw) {
 }
 
 void updateGauge(uint32_t now) {
-  if (!tftReady) {
+  if (!tftReady || gaugeMode != GaugeMode::Value) {
     return;
   }
 
@@ -676,7 +706,7 @@ void updateGaugeButton(uint32_t now) {
   if (now - lastChangeAt >= BUTTON_DEBOUNCE_MS && reading != buttonState) {
     buttonState = reading;
     if (buttonState == LOW) {
-      stepGaugeReading(true);
+      stepGaugeReading(true, now);
     }
   }
 }
@@ -707,21 +737,100 @@ bool isGaugeSelectable(size_t index) {
   return isPidSupported(readings[index].pid);
 }
 
+// Draws the reading-picker menu: GAUGE_MENU_VISIBLE_COUNT labels stacked in
+// the gauge rect, centered on the currently selected reading, wrapping
+// around the selectable list in both directions so it scrolls endlessly.
+void drawGaugeMenu() {
+  if (!tftReady) {
+    return;
+  }
+  size_t selectable[READING_COUNT];
+  size_t total = 0;
+  for (size_t i = 0; i < READING_COUNT; ++i) {
+    if (isGaugeSelectable(i)) {
+      selectable[total++] = i;
+    }
+  }
+  if (total == 0) {
+    return;
+  }
+  size_t currentPos = 0;
+  for (size_t i = 0; i < total; ++i) {
+    if (selectable[i] == gaugeReadingIndex) {
+      currentPos = i;
+      break;
+    }
+  }
+
+  tft->fillRect(GAUGE_RECT_X, GAUGE_RECT_Y, GAUGE_RECT_W, GAUGE_RECT_H, RGB565_BLACK);
+
+  constexpr int32_t half = GAUGE_MENU_VISIBLE_COUNT / 2;
+  for (int32_t row = -half; row <= half; ++row) {
+    int32_t pos = (static_cast<int32_t>(currentPos) + row) % static_cast<int32_t>(total);
+    if (pos < 0) {
+      pos += static_cast<int32_t>(total);
+    }
+    const char *label = readings[selectable[pos]].label;
+    const int16_t rowTop =
+        static_cast<int16_t>(GAUGE_RECT_Y + (row + half) * GAUGE_MENU_ROW_HEIGHT);
+
+    if (row == 0) {
+      // Highlight band behind the centered, selected entry.
+      tft->fillRect(GAUGE_RECT_X, rowTop, GAUGE_RECT_W, GAUGE_MENU_ROW_HEIGHT,
+                    RGB565_DARKSLATEGRAY);
+      tft->setTextColor(RGB565_WHITE, RGB565_DARKSLATEGRAY);
+      tft->setTextSize(2);
+      gaugeCenterPrint(label, rowTop + (GAUGE_MENU_ROW_HEIGHT - 16) / 2);
+    } else {
+      tft->setTextColor(
+          (row == 1 || row == -1) ? RGB565_LIGHTGRAY : RGB565_GRAY, RGB565_BLACK);
+      tft->setTextSize(1);
+      gaugeCenterPrint(label, rowTop + (GAUGE_MENU_ROW_HEIGHT - 8) / 2);
+    }
+  }
+}
+
 // Moves gaugeReadingIndex to the next (or previous) selectable entry,
 // wrapping around and skipping the rest. If none qualify, it cycles through
-// the LCD readings instead.
-void stepGaugeReading(bool forward) {
+// the LCD readings instead. Also (re)shows the reading-picker menu and
+// restarts its on-screen timeout, since this is what the encoder/button
+// call on every turn/press.
+void stepGaugeReading(bool forward, uint32_t now) {
   size_t index = gaugeReadingIndex;
+  bool found = false;
   for (size_t attempts = 0; attempts < READING_COUNT; ++attempts) {
     index = forward ? (index + 1) % READING_COUNT
                      : (index + READING_COUNT - 1) % READING_COUNT;
     if (isGaugeSelectable(index)) {
-      gaugeReadingIndex = index;
-      return;
+      found = true;
+      break;
     }
   }
-  gaugeReadingIndex = forward ? (gaugeReadingIndex + 1) % LCD_READING_COUNT
-                              : (gaugeReadingIndex + LCD_READING_COUNT - 1) % LCD_READING_COUNT;
+  gaugeReadingIndex = found ? index
+      : (forward ? (gaugeReadingIndex + 1) % LCD_READING_COUNT
+                 : (gaugeReadingIndex + LCD_READING_COUNT - 1) % LCD_READING_COUNT);
+
+  if (gaugeMode == GaugeMode::Value) {
+    // Entering the menu: clear away the needle/tail first so it doesn't
+    // just sit there frozen, half-hidden behind the menu text.
+    eraseGaugeIndicator();
+    gaugeMode = GaugeMode::Menu;
+  }
+  gaugeMenuLastActivityAt = now;
+  drawGaugeMenu();
+}
+
+// Switches the round screen back from the reading-picker menu to the
+// normal gauge once it's been idle (no encoder turns/button presses) for
+// GAUGE_MENU_TIMEOUT_MS. Invalidating lastGaugeIndex forces updateGauge()'s
+// next call to treat this like a fresh reading selection, fully redrawing
+// the gauge (label/unit/value) instead of assuming it's still on screen.
+void updateGaugeMenuTimeout(uint32_t now) {
+  if (gaugeMode == GaugeMode::Menu &&
+      now - gaugeMenuLastActivityAt >= GAUGE_MENU_TIMEOUT_MS) {
+    gaugeMode = GaugeMode::Value;
+    lastGaugeIndex = READING_COUNT;
+  }
 }
 
 // Makes sure the gauge is showing a selectable reading once scan results
@@ -830,7 +939,7 @@ void updateEncoder(uint32_t now) {
     lastClkState = clkState;
     if (clkState == LOW && now - lastStepAt >= ENCODER_DEBOUNCE_MS) {
       lastStepAt = now;
-      stepGaugeReading(digitalRead(ENCODER_DT_PIN) == HIGH);
+      stepGaugeReading(digitalRead(ENCODER_DT_PIN) == HIGH, now);
     }
   }
 }
@@ -1066,6 +1175,7 @@ void loop() {
   updateGaugeButton(now);
   updateEncoder(now);
   updateEncoderSwitch(now);
+  updateGaugeMenuTimeout(now);
 
   if (canReady) {
     // Bound the work per loop even on a busy vehicle network.
