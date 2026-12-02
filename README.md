@@ -1,8 +1,11 @@
 # UNO R4 WiFi OBD-II CAN display
 
-This example shows engine speed, vehicle speed, coolant temperature, calculated
-engine load, absolute throttle position, intake air temperature and fuel level
-on an I2C HD44780-compatible 1602 LCD. It sends standard OBD-II Mode 01 requests only; it
+This example shows live OBD-II data on two displays: an I2C HD44780-compatible
+1602 LCD that scrolls through nine readings (engine speed, MAF, engine run
+time, vehicle speed, coolant temperature, calculated engine load, throttle
+position, intake air temperature and fuel level), and a GC9A01 240x240 round
+TFT gauge that can show any supported Mode 01 PID. It sends standard OBD-II
+Mode 01 requests only; it
 does not clear trouble codes or change vehicle settings. It is an active CAN
 device, not a passive monitor.
 
@@ -50,6 +53,18 @@ Arduino pins directly to CAN-H or CAN-L.
 | OBD-II signal ground, pin 5 | Arduino GND and transceiver GND |
 | LCD backpack VCC / GND | 5V / GND |
 | LCD backpack SDA / SCL | A4 (SDA) / A5 (SCL), or corresponding SDA / SCL header pins |
+| Round TFT SCL / SDA | D7 / D6 (software SPI) |
+| Round TFT RES / DC / CS | D5 / D4 / D3 |
+| Round TFT BLK | D2 |
+| Round TFT VCC / GND | 3.3V / GND |
+| Gauge button (to GND) | D8 |
+| Rotary encoder CLK / DT / SW (to GND) | D12 / D11 / D9 |
+
+The TFT uses software SPI because the board's hardware SPI clock (D13) is the
+CAN RX pin. The button and encoder use the internal pull-ups, so wire them
+between the pin and GND. The TFT and encoder are optional: if the TFT fails to
+initialize the sketch keeps running, and with no CAN the gauge needle runs a
+demo sweep.
 
 Use the main SDA/SCL pins, not the 3.3 V Qwiic connector. Check the backpack's
 pin labels and supply requirements; adjust its contrast potentiometer if the
@@ -78,15 +93,15 @@ $cli = 'E:\arduino\cli\arduino-cli_1.5.2-rc.1_Windows_64bit\arduino-cli.exe'
 & $cli core update-index
 & $cli core install arduino:renesas_uno
 & $cli lib install hd44780
-& $cli board list
+& $cli lib install "GFX Library for Arduino"& $cli board list
 & $cli compile --fqbn arduino:renesas_uno:unor4wifi .\CAN_OBD_LCD
 & $cli upload -p COM3 --fqbn arduino:renesas_uno:unor4wifi .\CAN_OBD_LCD
 & $cli monitor -p COM3 -c baudrate=115200
 ```
 
 Replace `COM3` with the port reported by `board list`. The board core supplies
-`Arduino_CAN` and `Wire`; `hd44780` by Bill Perry is installed separately by
-the command above.
+`Arduino_CAN`, `Wire` and `EEPROM`; `hd44780` by Bill Perry and
+`GFX Library for Arduino` are installed separately by the commands above.
 If you use a different [Arduino CLI installation](https://arduino.github.io/arduino-cli/latest/installation/),
 adjust `$cli` accordingly.
 
@@ -107,9 +122,9 @@ If LCD initialization fails, an error code is printed to Serial and the sketch
 stops before starting CAN. Check the I2C wiring, power, contrast and supported
 backpack type; the library's `I2CexpDiag` example can help diagnose the display.
 
-The two LCD rows automatically scroll down one value every second, wrapping
-back to RPM after fuel level. Values are requested sequentially, one per second,
-so each of the seven PIDs is requested approximately every seven seconds.
+The two LCD rows automatically scroll down one value every two seconds,
+wrapping back to RPM after fuel level. The LCD readings other than the one on
+the gauge are requested sequentially, one per second.
 Temperatures are in Celsius; percentages are truncated to whole numbers.
 A timeout is logged to Serial after 750 ms. CAN initialization
 failure is shown on the LCD; transmit failures are logged and shown as
@@ -117,5 +132,28 @@ failure is shown on the LCD; transmit failures are logged and shown as
 answered the request. If values remain `--`, check ignition, wiring, transceiver
 mode, vehicle protocol and PID support. Some vehicles only respond when the
 engine is running; follow the vehicle and test equipment safety instructions.
+
+## Round display gauge
+
+The round display shows one PID at a time as a large value with a rainbow-tailed
+needle, and requests it every 500 ms. Turn the rotary encoder (or press the
+button on D8) to select the next or previous PID. Vehicle speed is shown in
+mph, and the odometer, distance with MIL on and distance since codes cleared
+are shown in miles; other PIDs use the units on screen. Status PIDs that are
+bit-encoded (monitor status, fuel type and similar) are shown as hex digits.
+
+Before a scan, the gauge cycles through the same nine PIDs as the LCD. To
+discover what the vehicle supports, **press the encoder switch (D9)** to run a
+supported-PID scan: the LCD shows the scan progress and then the number of
+PIDs found, and normal polling is paused while it runs. The result is saved to
+the board's data flash (through the `EEPROM` library) and reloaded at power-up,
+so the gauge then cycles only through PIDs the vehicle reported that the sketch
+can decode. A scan that gets no response does not overwrite saved results. The
+LCD's list of readings is not affected by the scan results.
+
+About 100 single-frame Mode 01 PIDs have decoders, including fuel trims, MAP,
+timing advance, O2 and lambda sensors, catalyst temperatures, pedal and throttle
+positions, fuel rate and torque. Add more by appending an entry to `readings[]`
+in `CAN_OBD_LCD.ino`. PIDs that need multi-frame responses are not supported.
 
 Reference: [Arduino UNO R4 WiFi CAN tutorial](https://docs.arduino.cc/tutorials/uno-r4-wifi/can/).
